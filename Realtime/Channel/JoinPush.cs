@@ -10,8 +10,16 @@ internal class JoinPush
 	[JsonProperty("config")]
 	public JoinPushConfig Config { get; private set; }
 
-	public JoinPush(BroadcastOptions? broadcastOptions = null, PresenceOptions? presenceOptions = null, List<PostgresChangesOptions>? postgresChangesOptions = null)
+	/// <summary>
+	/// The player's token, sent with the join (as realtime-js does) so Realtime checks the channel's
+	/// postgres_changes subscriptions as the player instead of as anon.
+	/// </summary>
+	[JsonProperty("access_token", NullValueHandling = NullValueHandling.Ignore)]
+	public string? AccessToken { get; private set; }
+
+	public JoinPush(BroadcastOptions? broadcastOptions = null, PresenceOptions? presenceOptions = null, List<PostgresChangesOptions>? postgresChangesOptions = null, string? accessToken = null)
 	{
+		AccessToken = string.IsNullOrEmpty(accessToken) ? null : accessToken;
 		Config = new JoinPushConfig
 		{
 			Broadcast = broadcastOptions,
