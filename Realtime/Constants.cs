@@ -214,6 +214,11 @@ public static class Constants
     public const string ChannelEventBroadcast = "broadcast";
 
     /// <summary>
+    /// Phoenix Server Event: PRESENCE
+    /// </summary>
+    public const string ChannelEventPresence = "presence";
+
+    /// <summary>
     /// Phoenix Server Event: PRESENCE_STATE
     /// </summary>
     public const string ChannelEventPresenceState = "presence_state";

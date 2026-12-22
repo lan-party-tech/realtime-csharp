@@ -82,9 +82,47 @@ public class SocketResponse : IRealtimeSocketResponse
 	public string? Ref { get; set; }
 
 	/// <summary>
+	/// The server-provided join reference identifying which subscription emitted this frame, if present.
+	/// </summary>
+	[JsonProperty("join_ref")]
+	public string? JoinRef { get; set; }
+
+	/// <summary>
 	/// The raw JSON string of the received data.
 	/// </summary>
 	[JsonIgnore]
 	internal string? Json { get; set; }
+
+	/// <summary>
+	/// The transport session that received this frame, if dispatched from <see cref="RealtimeSocket"/>.
+	/// </summary>
+	[JsonIgnore]
+	internal RealtimeSocket.TransportSession? ReceiveSession { get; set; }
+
+	/// <summary>
+	/// The socket connection generation observed when this frame was received.
+	/// </summary>
+	[JsonIgnore]
+	internal long ReceiveGeneration { get; set; }
+
+	/// <summary>
+	/// The monotonic per-session receive sequence assigned when this frame arrived on the transport,
+	/// or <c>-1</c> if not received through <see cref="RealtimeSocket"/>.
+	/// </summary>
+	[JsonIgnore]
+	internal long ReceiveSequence { get; set; } = -1;
+
+	/// <summary>
+	/// The channel subscription lease active when this broadcast was dispatched.
+	/// </summary>
+	[JsonIgnore]
+	internal object? SubscriptionLease { get; set; }
+
+	/// <summary>
+	/// Atomic claim flag (0 = unclaimed, 1 = claimed) ensuring a single fallback
+	/// <c>presence_diff</c> completes at most one outstanding presence <see cref="Channel.Push"/>.
+	/// </summary>
+	[JsonIgnore]
+	internal int PresenceDiffClaimed;
 }
 }

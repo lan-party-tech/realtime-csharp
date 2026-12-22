@@ -1,7 +1,9 @@
 ﻿using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Diagnostics.CodeAnalysis;
+using System.IO;
 using System.Net.WebSockets;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
@@ -61,17 +63,25 @@ public class Client : IRealtimeClient<RealtimeSocket, RealtimeChannel>
     }
 
     // Contract construction uses reflection and emits member accessors. Reuse its thread-safe
-    // cache across socket messages; keep settings/converters fresh so current date options and
-    // caller customizations retain their existing per-request behavior.
+    // cache across socket messages; keep the public SerializerSettings getter returning fresh
+    // settings/converters for callers, while internal encode/decode paths reuse an immutable
+    // cached instance keyed by DateTimeFormat so every packet does not allocate new settings.
     private readonly CustomContractResolver _contractResolver = new();
+    private volatile CachedSerializerSettings? _internalSerializerSettings;
 
-    /// <summary>
-    /// Custom Serializer resolvers and converters that will be used for encoding and decoding Postgrest JSON responses.
-    ///
-    /// By default, Postgrest seems to use a date format that C# and Newtonsoft do not like, so this initial
-    /// configuration handles that.
-    /// </summary>
-    public JsonSerializerSettings SerializerSettings =>
+    private sealed class CachedSerializerSettings
+    {
+        public readonly string DateTimeFormat;
+        public readonly JsonSerializerSettings Settings;
+
+        public CachedSerializerSettings(string dateTimeFormat, JsonSerializerSettings settings)
+        {
+            DateTimeFormat = dateTimeFormat;
+            Settings = settings;
+        }
+    }
+
+    private JsonSerializerSettings CreateSerializerSettings(string dateTimeFormat) =>
         new()
         {
             ContractResolver = _contractResolver,
@@ -81,11 +91,34 @@ public class Client : IRealtimeClient<RealtimeSocket, RealtimeChannel>
                 new IsoDateTimeConverter
                 {
                     DateTimeStyles = Options.DateTimeStyles,
-                    DateTimeFormat = Options.DateTimeFormat
+                    DateTimeFormat = dateTimeFormat
                 }
             },
             MissingMemberHandling = MissingMemberHandling.Ignore
         };
+
+    internal JsonSerializerSettings InternalSerializerSettings
+    {
+        get
+        {
+            var format = Options.DateTimeFormat;
+            var cached = _internalSerializerSettings;
+            if (cached != null && string.Equals(cached.DateTimeFormat, format, StringComparison.Ordinal))
+                return cached.Settings;
+
+            var settings = CreateSerializerSettings(format);
+            _internalSerializerSettings = new CachedSerializerSettings(format, settings);
+            return settings;
+        }
+    }
+
+    /// <summary>
+    /// Custom Serializer resolvers and converters that will be used for encoding and decoding Postgrest JSON responses.
+    ///
+    /// By default, Postgrest seems to use a date format that C# and Newtonsoft do not like, so this initial
+    /// configuration handles that.
+    /// </summary>
+    public JsonSerializerSettings SerializerSettings => CreateSerializerSettings(Options.DateTimeFormat);
 
     /// <summary>
     /// JWT Access token for WALRUS security
@@ -106,7 +139,8 @@ public class Client : IRealtimeClient<RealtimeSocket, RealtimeChannel>
     /// Keys are of encoded value: `{database}{:schema?}{:table?}{:col.eq.:value?}`
     /// Values are of type `RealtimeChannel<T> where T : BaseModel, new()`;
     /// </summary>
-    private readonly Dictionary<string, RealtimeChannel> _subscriptions;
+    private readonly ConcurrentDictionary<string, RealtimeChannel> _subscriptions;
+    private readonly object _subscriptionGate = new();
 
     /// <summary>
     /// Initializes a Client instance, this method should be called prior to any other method.
@@ -117,12 +151,9 @@ public class Client : IRealtimeClient<RealtimeSocket, RealtimeChannel>
     public Client(string realtimeUrl, ClientOptions? options = null)
     {
         _realtimeUrl = realtimeUrl;
-        _subscriptions = new Dictionary<string, RealtimeChannel>();
+        _subscriptions = new ConcurrentDictionary<string, RealtimeChannel>();
 
-        options ??= new ClientOptions();
-        options.Encode ??= DefaultMessageEncoder;
-        options.Decode ??= DefaultMessageDecoder;
-        Options = options;
+        Options = ClientOptions.BindForClient(options, DefaultMessageEncoder, DefaultMessageDecoder);
     }
 
 
@@ -341,17 +372,22 @@ public class Client : IRealtimeClient<RealtimeSocket, RealtimeChannel>
     {
         var topic = $"realtime:{channelName}";
 
-        if (_subscriptions.TryGetValue(topic, out var channel))
+        if (_subscriptions.TryGetValue(topic, out var channel) && !channel.IsDisposed)
             return channel;
 
-        if (Socket == null)
-            throw new Exception("Socket must exist, was `Connect` called?");
+        lock (_subscriptionGate)
+        {
+            if (_subscriptions.TryGetValue(topic, out channel) && !channel.IsDisposed)
+                return channel;
 
-        var subscription = new RealtimeChannel(Socket!, topic,
-            new ChannelOptions(Options, () => AccessToken, SerializerSettings));
-        _subscriptions.Add(topic, subscription);
+            if (Socket == null)
+                throw new Exception("Socket must exist, was `Connect` called?");
 
-        return subscription;
+            var subscription = new RealtimeChannel(Socket!, topic,
+                new ChannelOptions(Options, () => AccessToken, SerializerSettings));
+            _subscriptions[topic] = subscription;
+            return subscription;
+        }
     }
 
     /// <summary>
@@ -369,38 +405,69 @@ public class Client : IRealtimeClient<RealtimeSocket, RealtimeChannel>
     {
         var key = Utils.GenerateChannelTopic(database, schema, table, column, value);
 
-        if (_subscriptions.TryGetValue(key, out var channel))
+        if (_subscriptions.TryGetValue(key, out var channel) && !channel.IsDisposed)
             return channel;
 
-        if (Socket == null)
-            throw new Exception("Socket must exist, was `Connect` called?");
+        lock (_subscriptionGate)
+        {
+            if (_subscriptions.TryGetValue(key, out channel) && !channel.IsDisposed)
+                return channel;
 
-        var changesOptions = new PostgresChangesOptions(schema, table,
-            filter: column != null && value != null ? $"{column}=eq.{value}" : null, parameters: parameters);
-        var options = new ChannelOptions(Options, () => AccessToken, SerializerSettings);
+            if (Socket == null)
+                throw new Exception("Socket must exist, was `Connect` called?");
 
-        var subscription = new RealtimeChannel(Socket!, key, options);
-        subscription.Register(changesOptions);
+            var changesOptions = new PostgresChangesOptions(schema, table,
+                filter: column != null && value != null ? $"{column}=eq.{value}" : null, parameters: parameters);
+            var options = new ChannelOptions(Options, () => AccessToken, SerializerSettings);
 
-        _subscriptions.Add(key, subscription);
-
-        return subscription;
+            var subscription = new RealtimeChannel(Socket!, key, options);
+            subscription.Register(changesOptions);
+            _subscriptions[key] = subscription;
+            return subscription;
+        }
     }
 
     /// <summary>
     /// Removes a channel subscription.
     /// </summary>
     /// <param name="channel"></param>
-    public void Remove(RealtimeChannel channel)
+    public void Remove(RealtimeChannel channel) =>
+        RemoveInternal(channel, null, null);
+
+    /// <summary>
+    /// Atomically queues a final fire-and-forget broadcast immediately ahead of the channel's
+    /// <c>phx_leave</c> on the same transport session, tears down the channel, and removes it.
+    /// </summary>
+    /// <param name="channel"></param>
+    /// <param name="finalBroadcastEvent"></param>
+    /// <param name="finalBroadcastPayload"></param>
+    public bool Remove(RealtimeChannel channel, string finalBroadcastEvent, object finalBroadcastPayload) =>
+        RemoveInternal(channel, finalBroadcastEvent, finalBroadcastPayload);
+
+    private bool RemoveInternal(RealtimeChannel channel, string? finalBroadcastEvent, object? finalBroadcastPayload)
     {
-        // A joining/errored subscription still owns pending requests and retry
-        // timers. Cancel those too, so leaving a room cannot resurrect its channel.
-        channel.Unsubscribe();
-        // A delayed cleanup for an old room visit must not evict a newer channel
-        // that has since been registered under the same topic.
-        if (_subscriptions.TryGetValue(channel.Topic, out var current)
-            && ReferenceEquals(current, channel))
-            _subscriptions.Remove(channel.Topic);
+        RealtimeChannel.TeardownCallbacks? callbacks;
+        lock (_subscriptionGate)
+        {
+            try
+            {
+                // Mark disposed, detach listeners, and queue the optional departure + phx_leave
+                // BEFORE evicting from _subscriptions so any concurrent or callback-driven lookup
+                // gets a fresh replacement whose phx_join is guaranteed to follow the leave.
+                callbacks = channel.BeginTeardownAndQueueLeave(finalBroadcastEvent, finalBroadcastPayload);
+            }
+            finally
+            {
+                ((ICollection<KeyValuePair<string, RealtimeChannel>>)_subscriptions)
+                    .Remove(new KeyValuePair<string, RealtimeChannel>(channel.Topic, channel));
+            }
+        }
+
+        if (callbacks == null)
+            return false;
+
+        channel.CompleteTeardownCallbacks(callbacks);
+        return callbacks.FinalBroadcastQueued;
     }
 
     /// <summary>
@@ -413,21 +480,181 @@ public class Client : IRealtimeClient<RealtimeSocket, RealtimeChannel>
     /// <param name="callback"></param>
     private void DefaultMessageEncoder(object payload, Action<string> callback)
     {
-        callback(JsonConvert.SerializeObject(payload, SerializerSettings));
+        callback(JsonConvert.SerializeObject(payload, InternalSerializerSettings));
+    }
+
+    private bool ShouldSkipGenericPayload(string? topic, string? rawEvent)
+    {
+        // presence_state carries arbitrary user-keyed entries at the root of payload;
+        // deserializing it into SocketResponsePayload would collide with fields such as
+        // "status", "joins", or "leaves" (RealtimePresence parses response.Json directly).
+        if (string.Equals(rawEvent, ChannelEventPresenceState, StringComparison.Ordinal))
+            return true;
+
+        return string.Equals(rawEvent, ChannelEventBroadcast, StringComparison.Ordinal)
+            && topic != null
+            && _subscriptions.TryGetValue(topic, out var channel)
+            && channel.UsesRawBroadcastOnly;
+    }
+
+    private static SocketResponsePayload? DeserializePayloadProperty(
+        string json,
+        JsonSerializerSettings settings,
+        bool preferDecimalFloats)
+    {
+        if (preferDecimalFloats)
+        {
+            // Never fall back to permissive whole-payload Double parsing for presence_diff:
+            // malformed JSON (e.g. trailing commas) must not bypass per-token precision.
+            if (PrecisionJsonReader.TryParsePropertyJObject(json, "payload", out var payloadObj))
+                return payloadObj?.ToObject<SocketResponsePayload>(JsonSerializer.Create(settings));
+            return null;
+        }
+
+        return DeserializePayloadPropertyCore(json, settings, FloatParseHandling.Double);
+    }
+
+    private static SocketResponsePayload? DeserializePayloadPropertyCore(
+        string json,
+        JsonSerializerSettings settings,
+        FloatParseHandling floatParseHandling)
+    {
+        SocketResponsePayload? result = null;
+        using var textReader = new StringReader(json);
+        using var reader = new JsonTextReader(textReader) { FloatParseHandling = floatParseHandling };
+        if (!reader.Read() || reader.TokenType != JsonToken.StartObject)
+            return null;
+
+        while (reader.Read() && reader.TokenType != JsonToken.EndObject)
+        {
+            if (reader.TokenType != JsonToken.PropertyName)
+                continue;
+
+            var property = reader.Value as string;
+            if (!reader.Read())
+                break;
+
+            if (string.Equals(property, "payload", StringComparison.OrdinalIgnoreCase))
+                result = JsonSerializer.Create(settings).Deserialize<SocketResponsePayload>(reader);
+            else
+                reader.Skip();
+        }
+
+        return result;
     }
 
     /// <summary>
     /// The default socket message decoder, used to deserialize messages from the socket server.
     /// Ref: <see cref="SocketResponse{T}"/>
     ///
-    /// It is unlikely that this will be overriden by the developer. 
+    /// It is unlikely that this will be overriden by the developer.
     /// </summary>
     /// <param name="payload"></param>
     /// <param name="callback"></param>
     private void DefaultMessageDecoder(string payload, Action<SocketResponse?> callback)
     {
-        var response = new SocketResponse(SerializerSettings);
-        JsonConvert.PopulateObject(payload, response, SerializerSettings);
+        if (string.IsNullOrWhiteSpace(payload))
+        {
+            callback(null);
+            return;
+        }
+
+        var settings = InternalSerializerSettings;
+        SocketResponse? response = null;
+        var sawTopic = false;
+        var sawEvent = false;
+        var skippedPayload = false;
+
+        try
+        {
+            using var textReader = new StringReader(payload);
+            using var reader = new JsonTextReader(textReader);
+            if (reader.Read() && reader.TokenType == JsonToken.StartObject)
+            {
+                var candidate = new SocketResponse(settings);
+                var completedRoot = false;
+                while (reader.Read())
+                {
+                    if (reader.TokenType == JsonToken.EndObject)
+                    {
+                        completedRoot = true;
+                        break;
+                    }
+
+                    if (reader.TokenType != JsonToken.PropertyName)
+                        continue;
+
+                    var property = reader.Value as string;
+                    if (string.Equals(property, "topic", StringComparison.OrdinalIgnoreCase))
+                    {
+                        candidate.Topic = reader.ReadAsString();
+                        sawTopic = true;
+                    }
+                    else if (string.Equals(property, "event", StringComparison.OrdinalIgnoreCase))
+                    {
+                        candidate._event = reader.ReadAsString();
+                        sawEvent = true;
+                    }
+                    else if (string.Equals(property, "ref", StringComparison.OrdinalIgnoreCase))
+                    {
+                        candidate.Ref = reader.ReadAsString();
+                    }
+                    else if (string.Equals(property, "join_ref", StringComparison.OrdinalIgnoreCase))
+                    {
+                        candidate.JoinRef = reader.ReadAsString();
+                    }
+                    else if (string.Equals(property, "payload", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!reader.Read())
+                            break;
+
+                        if (sawTopic && sawEvent)
+                        {
+                            if (ShouldSkipGenericPayload(candidate.Topic, candidate._event))
+                            {
+                                reader.Skip();
+                            }
+                            else if (candidate._event == ChannelEventPresenceDiff)
+                            {
+                                // Route presence_diff through DeserializePayloadProperty so both
+                                // normal and payload-first frames preserve decimal precision.
+                                reader.Skip();
+                                skippedPayload = true;
+                            }
+                            else
+                            {
+                                candidate.Payload = JsonSerializer.Create(settings).Deserialize<SocketResponsePayload>(reader);
+                            }
+                        }
+                        else
+                        {
+                            reader.Skip();
+                            skippedPayload = true;
+                        }
+                    }
+                    else if (reader.Read())
+                    {
+                        reader.Skip();
+                    }
+                }
+
+                // Require a completed root object AND end-of-input so truncated JSON or
+                // trailing invalid/extra tokens cannot pass as valid control acknowledgements.
+                if (completedRoot && !reader.Read())
+                    response = candidate;
+            }
+
+            if (response != null && skippedPayload && !ShouldSkipGenericPayload(response.Topic, response._event))
+                response.Payload = DeserializePayloadProperty(
+                    payload,
+                    settings,
+                    preferDecimalFloats: response._event == ChannelEventPresenceDiff);
+        }
+        catch (JsonException)
+        {
+            response = null;
+        }
+
         callback(response);
     }
 

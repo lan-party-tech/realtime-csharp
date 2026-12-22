@@ -26,20 +26,24 @@ namespace Supabase.Realtime
         private SocketResponse? _lastSocketResponse;
 
         private readonly HandlerList<IRealtimeBroadcast.BroadcastEventHandler> _broadcastEventHandlers = new();
+        private readonly HandlerList<IRealtimeBroadcast.RawBroadcastEventHandler> _rawBroadcastEventHandlers = new();
+        private readonly HandlerList<IRealtimeBroadcast.ScopedRawBroadcastEventHandler> _scopedRawBroadcastEventHandlers = new();
 
         /// <summary>
         /// The last received broadcast.
         /// </summary>
         public TBroadcastModel? Current()
         {
-            if (_lastSocketResponse == null) return null;
+            var last = _lastSocketResponse;
+            if (last?.Json == null) return null;
 
-            var obj = JsonConvert.DeserializeObject<SocketResponse<TBroadcastModel>>(_lastSocketResponse.Json!,
-                _serializerSettings);
+            return DeserializeBroadcastPayload(last.Json);
+        }
 
-            if (obj == null || obj.Payload == null) return null;
-
-            return obj.Payload;
+        private TBroadcastModel? DeserializeBroadcastPayload(string json)
+        {
+            var obj = JsonConvert.DeserializeObject<SocketResponse<TBroadcastModel>>(json, _serializerSettings);
+            return obj?.Payload;
         }
 
         /// <summary>
@@ -75,10 +79,96 @@ namespace Supabase.Realtime
         public void ClearBroadcastEventHandlers() =>
             _broadcastEventHandlers.Clear();
 
-        private void NotifyBroadcastEventHandlers()
+        /// <summary>
+        /// Adds a raw broadcast event listener that receives the raw socket JSON frame.
+        /// </summary>
+        /// <param name="handler"></param>
+        public void AddRawBroadcastEventHandler(IRealtimeBroadcast.RawBroadcastEventHandler handler) =>
+            _rawBroadcastEventHandlers.Add(handler);
+
+        /// <summary>
+        /// Removes a raw broadcast event listener.
+        /// </summary>
+        /// <param name="handler"></param>
+        public void RemoveRawBroadcastEventHandler(IRealtimeBroadcast.RawBroadcastEventHandler handler) =>
+            _rawBroadcastEventHandlers.Remove(handler);
+
+        /// <summary>
+        /// Clears all raw broadcast event listeners.
+        /// </summary>
+        public void ClearRawBroadcastEventHandlers() =>
+            _rawBroadcastEventHandlers.Clear();
+
+        /// <summary>
+        /// Adds a raw broadcast event handler that receives the raw JSON frame and active subscription token.
+        /// </summary>
+        /// <param name="handler"></param>
+        public void AddScopedRawBroadcastEventHandler(IRealtimeBroadcast.ScopedRawBroadcastEventHandler handler) =>
+            _scopedRawBroadcastEventHandlers.Add(handler);
+
+        /// <summary>
+        /// Removes a scoped raw broadcast event handler.
+        /// </summary>
+        /// <param name="handler"></param>
+        public void RemoveScopedRawBroadcastEventHandler(IRealtimeBroadcast.ScopedRawBroadcastEventHandler handler) =>
+            _scopedRawBroadcastEventHandlers.Remove(handler);
+
+        /// <summary>
+        /// Clears all scoped raw broadcast event handlers.
+        /// </summary>
+        public void ClearScopedRawBroadcastEventHandlers() =>
+            _scopedRawBroadcastEventHandlers.Clear();
+
+        bool IRealtimeBroadcast.UsesRawBroadcastOnly =>
+            (_rawBroadcastEventHandlers.Snapshot.Length > 0 || _scopedRawBroadcastEventHandlers.Snapshot.Length > 0)
+            && _broadcastEventHandlers.Snapshot.Length == 0;
+
+        private void NotifyBroadcastEventHandlers(
+            IRealtimeBroadcast.BroadcastEventHandler[] handlers,
+            string json,
+            object? subscriptionToken)
         {
-            foreach (var handler in _broadcastEventHandlers.Snapshot)
-                handler.Invoke(this, Current());
+            if (handlers.Length == 0) return;
+
+            // Single-listener fast path deserializes once; multiple legacy listeners each receive
+            // an independent payload instance (matching base Current() per listener) so mutating
+            // the payload in one listener cannot leak into subsequent listeners.
+            for (var i = 0; i < handlers.Length; i++)
+            {
+                if (!_channel.IsSubscriptionTokenCurrent(subscriptionToken))
+                    return;
+
+                TBroadcastModel? current;
+                try
+                {
+                    current = DeserializeBroadcastPayload(json);
+                }
+                catch (Exception exception)
+                {
+                    ReportHandlerFailure("broadcast", exception);
+                    return;
+                }
+
+                // Revalidate after deserialization in case a custom converter or property setter
+                // triggered a reentrant Rejoin()/Unsubscribe() while constructing the payload.
+                if (!_channel.IsSubscriptionTokenCurrent(subscriptionToken))
+                    return;
+
+                try
+                {
+                    handlers[i].Invoke(this, current);
+                }
+                catch (Exception exception)
+                {
+                    ReportHandlerFailure("broadcast", exception);
+                }
+            }
+        }
+
+        private void ReportHandlerFailure(string kind, Exception exception)
+        {
+            try { Debugger.Instance.Log(this, $"Broadcast callback failed: {kind}", exception); }
+            catch { /* A diagnostic consumer must not abort remaining listeners. */ }
         }
 
         /// <summary>
@@ -92,8 +182,56 @@ namespace Supabase.Realtime
                 throw new ArgumentException(
                     $"Expected parsable JSON response, instead received: `{JsonConvert.SerializeObject(response)}`");
 
+            var token = response.SubscriptionLease;
+            if (!_channel.IsSubscriptionTokenCurrent(token))
+                return;
+
+            var json = response.Json;
+            // Capture all listener snapshots before invoking any user callback so a listener
+            // added during a reentrant Rejoin()/Subscribe() cannot receive this retired frame.
+            var rawHandlers = _rawBroadcastEventHandlers.Snapshot;
+            var scopedHandlers = _scopedRawBroadcastEventHandlers.Snapshot;
+            var typedHandlers = _broadcastEventHandlers.Snapshot;
+
             _lastSocketResponse = response;
-            NotifyBroadcastEventHandlers();
+
+            if (rawHandlers.Length > 0)
+            {
+                for (var i = 0; i < rawHandlers.Length; i++)
+                {
+                    if (!_channel.IsSubscriptionTokenCurrent(token))
+                        return;
+
+                    try
+                    {
+                        rawHandlers[i].Invoke(this, json);
+                    }
+                    catch (Exception exception)
+                    {
+                        ReportHandlerFailure("raw", exception);
+                    }
+                }
+            }
+
+            if (scopedHandlers.Length > 0)
+            {
+                for (var i = 0; i < scopedHandlers.Length; i++)
+                {
+                    if (!_channel.IsSubscriptionTokenCurrent(token))
+                        return;
+
+                    try
+                    {
+                        scopedHandlers[i].Invoke(this, json, token);
+                    }
+                    catch (Exception exception)
+                    {
+                        ReportHandlerFailure("raw", exception);
+                    }
+                }
+            }
+
+            NotifyBroadcastEventHandlers(typedHandlers, json, token);
         }
 
         /// <summary>

@@ -17,6 +17,12 @@ public interface IRealtimePresence
     delegate void PresenceEventHandler(IRealtimePresence sender, EventType eventType);
 
     /// <summary>
+    /// Delegate for a presence event that also receives the channel's active subscription token
+    /// so asynchronous dispatch can reject snapshots from a retired join attempt or transport session.
+    /// </summary>
+    delegate void ScopedPresenceEventHandler(IRealtimePresence sender, EventType eventType, object? subscriptionToken);
+
+    /// <summary>
     /// Mapping of presence event types
     /// </summary>
     public enum EventType
@@ -68,6 +74,26 @@ public interface IRealtimePresence
     /// </summary>
     /// <param name="eventType"></param>
     void ClearPresenceEventHandlers(EventType? eventType = null);
+
+    /// <summary>
+    /// Add a scoped presence event handler that receives the active subscription token.
+    /// </summary>
+    /// <param name="eventType"></param>
+    /// <param name="handler"></param>
+    void AddScopedPresenceEventHandler(EventType eventType, ScopedPresenceEventHandler handler);
+
+    /// <summary>
+    /// Remove a scoped presence event handler.
+    /// </summary>
+    /// <param name="eventType"></param>
+    /// <param name="handler"></param>
+    void RemoveScopedPresenceEventHandlers(EventType eventType, ScopedPresenceEventHandler handler);
+
+    /// <summary>
+    /// Clear scoped presence event handlers.
+    /// </summary>
+    /// <param name="eventType"></param>
+    void ClearScopedPresenceEventHandlers(EventType? eventType = null);
         
     internal void TriggerSync(SocketResponse response);
     internal void TriggerDiff(SocketResponse args);
