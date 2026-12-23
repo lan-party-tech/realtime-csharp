@@ -29,5 +29,11 @@ public class BasePresence
     /// </summary>
     /// <returns></returns>
     public bool ShouldSerializePhoenixPrevRef() => false;
+
+    /// <summary>
+    /// Creates a detached shallow clone of this presence model for snapshot isolation.
+    /// </summary>
+    /// <returns></returns>
+    protected internal virtual BasePresence CloneSnapshotModel() => (BasePresence)MemberwiseClone();
 }
 }

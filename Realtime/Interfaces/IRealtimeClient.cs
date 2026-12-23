@@ -127,6 +127,16 @@ public interface IRealtimeClient<TSocket, TChannel>: IGettableHeaders
     void Remove(TChannel channel);
 
     /// <summary>
+    /// Atomically queues a final fire-and-forget broadcast immediately ahead of the channel's
+    /// <c>phx_leave</c> on the same transport session, tears down the channel, and removes it.
+    /// Returns true if the final broadcast was queued on an active live transport session.
+    /// </summary>
+    /// <param name="channel"></param>
+    /// <param name="finalBroadcastEvent"></param>
+    /// <param name="finalBroadcastPayload"></param>
+    bool Remove(TChannel channel, string finalBroadcastEvent, object finalBroadcastPayload);
+
+    /// <summary>
     /// Sets the authentication JWT to be passed into all realtime channels. Used for WALRUS permissions.
     /// </summary>
     /// <param name="jwt"></param>
